@@ -43,3 +43,21 @@ Renew the lease and [queue visibility timeout](https://docs.aws.amazon.com/AWSSi
 ### When to simplify
 
 Inline validation saves a queue, a relay and a status endpoint for small bounded requests. It also holds connections open throughout parsing. The asynchronous version pays for object storage, extra writes and polling to isolate bursts and recover interrupted work. Benchmark both paths against the acknowledgement target before adopting the additional infrastructure.
+
+## 02 · Resuming a CSV import
+
+A warehouse imports a nightly CSV with one header and 100,000 product records. Operators need to resume after a worker crash without duplicating rows. Keep the source version immutable and stage rows in the same database as the checkpoint.
+
+### Where to restart
+
+Create an import ID tied to the source version and CSV settings. After parsing the header, save its column mapping, the byte offset of the first data record and a committed count of zero.
+
+1. Read from the saved offset using the original settings. Parse up to 1,000 complete records. A quoted field can contain newlines, so use the parser's consumed byte count at a record boundary. A buffered reader may already have read ahead.
+2. In one transaction, insert rows keyed by import ID and record number and advance the offset and count only if the previous checkpoint still matches. Roll back the entire batch on a mismatch and reload the checkpoint.
+3. At clean end of file, mark the import complete in the final transaction. Readers use only completed imports. On malformed CSV, roll back the pending batch and report its first failing record number. Start a new import for a corrected file.
+
+### Recovery drill
+
+Stop the worker after it parses record 12,400 but before it commits batch 13. Resume with the same import ID and verify that the worker starts at record 12,001. It replays 400 records and processes 88,000 records in total after restart. Check that the completed import contains exactly one row for each record number from 1 through 100,000.
+
+Smaller batches reduce replay but increase commit overhead. Halving the batch size to 500 doubles the number of data commits from 100 to 200 and caps replay at 500 records per crash.
